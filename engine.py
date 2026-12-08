@@ -55,7 +55,7 @@ def _duckdb():
         import duckdb
     except ImportError as exc:
         raise EngineError(
-            "DuckDB is not installed. Reinstall or re-enable the grimoire plugin and accept its Python dependencies."
+            "Data questions are not available here: the query engine is not installed."
         ) from exc
     return duckdb
 
@@ -264,7 +264,7 @@ class Engine:
             os.stat(real)
         except PermissionError as exc:
             raise EngineError(
-                f"macOS or your system blocked access to {path}. Allow Hermes in System Settings > "
+                f"macOS or your system blocked access to {path}. Allow access in System Settings > "
                 "Privacy & Security > Files and Folders, or move the file to another folder."
             ) from exc
         except OSError:

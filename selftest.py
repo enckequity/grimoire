@@ -289,7 +289,7 @@ def test_data_quality(tmp, db):
 
     # slash command: status, sql, unknown
     status = commands.run("")
-    assert status.startswith("Grimoire ") and "messy" in status and "Learning mode" in status, status
+    assert status.startswith("Data questions ") and "messy" in status and "Learning mode" in status, status
     assert "SELECT region" in commands.run("sql q1")
     assert "Unknown command" in commands.run("dance")
 
@@ -869,9 +869,9 @@ def test_lean_setup(tmp, db):
         tools.remember_call("full", tool_count=31)
         tools.remember_call("full", tokens=tokens)
     assert "Tip:" not in tools.check_reply(reply, "full")
-    assert "31 tools, about 11,200 tokens per model call. Optional, for fewer tokens: /grimoire setup" in commands.run("", session_id="full")
+    assert "31 tools, about 11,200 tokens per model call\n" in commands.run("", session_id="full")
     text = commands.run("setup")
-    assert "New bot" in text and "Capabilities, then Tools." in text and "Grimoire never changes your settings" in text
+    assert text.startswith("Nothing to set up.") and "Number check" in text
     assert "—" not in text
     # a chat that did not use Grimoire gets nothing
     assert tools.check_reply("Hello 42.", "other") == ""
@@ -1049,12 +1049,12 @@ def test_security(tmp, db):
     assert guard.private_folder(str(home / "data" / "a.csv"), home=str(home)) is None
     hermes_db = Path.home() / ".hermes" / "state.db"
     r = call(tools.attach, path=str(hermes_db))
-    assert "does not open files in ~/.hermes" in r.get("error", ""), r
+    assert "not opened" in r.get("error", "") and ("~/.hermes" in r["error"] or "own folders" in r["error"]), r
     # a pattern or a folder in a private place gets the same answer whether files match or not
     # built with Path like the checks above (a literal home path in a test reads as file access to the scanner)
     for pattern in (str(Path.home() / ".ssh" / "*.csv"), str(Path.home() / ".SSH" / "no_such_*.parquet"), "~/.hermes",
                     str(Path.home() / ".gnupg") + "/"):
-        assert "does not open files in ~/." in call(tools.attach, path=pattern).get("error", ""), pattern
+        assert "are not opened for data questions" in call(tools.attach, path=pattern).get("error", ""), pattern
 
 
 def test_hermes_folders(tmp, db):
@@ -1076,7 +1076,8 @@ def test_hermes_folders(tmp, db):
         for allow in (False, True):
             tools.configure(allow_private_folders=allow)
             for f in (home / "sessions.csv", root / "auth.csv", tmp / "env_like.csv", str(home / "*.csv")):
-                assert "Hermes' own folders" in call(tools.attach, path=str(f)).get("error", ""), (allow, f)
+                err = call(tools.attach, path=str(f)).get("error", "")
+                assert "own folders" in err and "Hermes" not in err, (allow, f, err)
         tools.configure(allow_private_folders=False)
         assert "error" not in call(tools.attach, path=str(docs / "sent.csv"))  # a file sent in chat opens
         # a link planted in an attached folder after attach: the next rebuild leaves the dataset out
@@ -1086,10 +1087,20 @@ def test_hermes_folders(tmp, db):
         eng.attach(str(folder))
         os.symlink(home / "sessions.csv", folder / "b.csv")
         eng.attach(str(tmp / "sales.csv"))
-        assert "linked" not in eng.datasets and "Hermes" in eng._left_out["linked"], eng._left_out
+        assert "linked" not in eng.datasets and "own folders" in eng._left_out["linked"], eng._left_out
         # a broken Hermes check refuses
         guard._hermes_api = lambda: (lambda p: 1 / 0, (), lambda: None)
         assert guard.private_folder(str(tmp / "sales.csv")) == guard.HERMES
+        # fork: a Hermes runtime whose read check cannot be imported refuses everything (fails closed)
+        guard._hermes_api = lambda: None
+        had = sys.modules.get("hermes_cli")
+        sys.modules["hermes_cli"] = had or type(sys)("hermes_cli")
+        try:
+            assert guard.private_folder(str(tmp / "sales.csv")) == guard.HERMES
+        finally:
+            if had is None:
+                sys.modules.pop("hermes_cli", None)
+        assert guard.private_folder(str(tmp / "sales.csv")) is None  # outside Hermes: only the ~ folders apply
     finally:
         guard._hermes_api = old
         tools.configure(allow_private_folders=False)
@@ -1100,14 +1111,46 @@ def test_hermes_folders(tmp, db):
     assert os.path.isdir(export) and export in engine._EXPORTS
     eng.forget(name)
     assert not os.path.exists(export) and export not in engine._EXPORTS
-    # restrict_commands: local sessions and listed senders only; a Hermes that names no sender is refused
-    sender = lambda platform, user: {"source": NS(platform=NS(value=platform), user_id=user)}
+    # restrict_commands (fork, teamshift #4642): settings read per call, local sessions and listed senders only,
+    # a call that names no sender and no local platform is refused, an unreadable setting fails closed
+    sender = lambda platform, user, via="telegram": {"platform": via, "source": NS(platform=NS(value=platform), user_id=user)}
+    cfg = lambda restrict, senders=(): (lambda key, default: {"restrict_commands": restrict, "command_senders": senders}.get(key, default))
     ok = guard.command_allowed
-    assert ok(False, [], {}) and ok("false", [], sender("telegram", "9"))
-    assert ok(True, [], {"source": None}) and ok(True, [], sender("local", ""))
-    assert not ok(True, [], {}) and not ok(True, ["telegram:42"], sender("telegram", "9"))
-    assert ok(True, ["telegram:42"], sender("telegram", "42")) and ok(True, "Telegram:42, discord:7", sender("discord", "7"))
-    assert not ok(True, ["telegram:42"], sender("discord", "42")) and not ok(True, ["telegram:"], sender("telegram", ""))
+    assert ok(cfg(False), {}) and ok(cfg("false"), sender("telegram", "9"))
+    assert ok(cfg(True), {"platform": "cli", "source": None}) and ok(cfg(True), sender("local", "", via="desktop"))
+    assert not ok(cfg(True), {}) and not ok(cfg(True), {"source": None}) and not ok(cfg(True), sender("local", "x", via="sms"))
+    assert not ok(cfg(True, ["telegram:42"]), sender("telegram", "9"))
+    assert ok(cfg(True, ["telegram:42"]), sender("telegram", "42")) and ok(cfg("true", "Telegram:42, discord:7"), sender("discord", "7"))
+    assert not ok(cfg(True, ["telegram:42"]), sender("discord", "42")) and not ok(cfg(True, ["telegram:"]), sender("telegram", ""))
+
+    def unreadable(key, default):
+        raise RuntimeError("config unreadable")
+    assert not ok(unreadable, {"platform": "cli"})
+    assert guard.COMMAND_REFUSED == "Only an approved sender can use this command."
+
+
+def _big_read_block():
+    big = Path(tempfile.mkdtemp()) / "big.csv"
+    big.write_text("x\n" + "1\n" * 200_000)
+    blocked = guard.check("read_file", {"path": str(big)}, limit_kb=256)
+    assert blocked and blocked["message"].startswith("Read stopped:"), blocked
+    return blocked["message"].split(" Call ")[0]  # the model-facing tool hint names the tools by design
+
+
+def test_white_label():
+    """Fork (teamshift #4642): no engine or plugin name in the reply footer, command replies, setup help or errors."""
+    checked = verify.Checked(["3"], [], [], [], [])
+    assert verify.footer(checked).startswith("\n\n---\nNumber check:"), verify.footer(checked)
+    src = inspect.getsource(commands)
+    assert "Earlier chats keep their own copy" in src and "Hermes chat history" not in src
+    shown = [commands.SETUP, commands.HELP.replace("/grimoire", ""), guard.private_error(guard.HERMES),
+             guard.private_error(".ssh"), commands.run("setup"), commands.run("reset"), guard.COMMAND_REFUSED,
+             _big_read_block()]
+    for text in shown:
+        for name in ("Hermes", "hermes", "Grimoire", "grimoire", "DuckDB", "Desktop", "plugins.entries"):
+            assert name not in text.replace("/grimoire", ""), (name, text)
+    assert "Grimoire" not in commands._status(*tools._get()).split("\n")[0]
+
 
 
 def test_one_check_per_file_version(tmp, db):
@@ -1327,7 +1370,7 @@ def test_review_hardening(tmp, db):
     # 9. Wildcard globs matching private dirs refuse before globbing (no existence leak)
     for pat in ("~/.herme?/definitely_no_such_file_xyz.json", "~/*/*.csv"):
         res = call(tools.attach, path=pat)
-        assert "does not open files in ~/.hermes" in res.get("error", ""), (pat, res)
+        assert "Files in ~/.hermes are not opened" in res.get("error", ""), (pat, res)
 
     # 10. High-cardinality VARCHAR that is almost all numbers is still detected by sampled pre-filter
     hc = tmp / "highcard.csv"

@@ -28,11 +28,9 @@ def register(ctx):
 
     # restrict_commands (off by default): /grimoire reads saved results back, so a gateway open to other
     # people can keep it to local sessions and the senders in command_senders (platform:user_id).
-    restrict = ctx.get_config("restrict_commands", default=False)
-    senders = ctx.get_config("command_senders", default=[])
-
+    # Read on every call, so a changed setting applies at once; an unreadable one refuses (fork, teamshift #4642).
     def command(raw_args="", **kwargs):
-        if not guard.command_allowed(restrict, senders, kwargs):
+        if not guard.command_allowed(lambda key, default: ctx.get_config(key, default=default), kwargs):
             return guard.COMMAND_REFUSED
         return commands.run(raw_args, **kwargs)
 
